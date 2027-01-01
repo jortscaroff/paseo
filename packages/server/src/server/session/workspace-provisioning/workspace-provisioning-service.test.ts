@@ -460,6 +460,69 @@ test("re-opening an archived workspace by its exact path unarchives it and keeps
   expect(reopened.archivedAt).toBeNull();
 });
 
+async function archiveAt(cwd: string, projectId: string, createdAt: string, title?: string) {
+  const workspace = await provisioning.createWorkspaceForDirectory(cwd, title, projectId);
+  // Keep archive selection independent of clock resolution and random workspace IDs.
+  await workspaceRegistry.upsert({ ...workspace, createdAt });
+  await workspaceRegistry.archive(workspace.workspaceId, ARCHIVED_AT);
+  return workspace.workspaceId;
+}
+
+test("reopening a re-added directory skips archives of its removed project", async () => {
+  const cwd = path.join(tmpDir, "repo");
+  mkdirSync(cwd);
+  gitRoots.add(cwd);
+  const old = await provisioning.findOrCreateProjectForDirectory(cwd);
+  const removedId = await archiveAt(cwd, old.projectId, "2025-01-01T00:00:00.000Z");
+  await projectRegistry.remove(old.projectId);
+  const previous = await workspaceRegistry.get(removedId);
+
+  const project = await provisioning.findOrCreateProjectForDirectory(cwd);
+  const currentId = await archiveAt(
+    cwd,
+    project.projectId,
+    "2025-02-01T00:00:00.000Z",
+    "Current work",
+  );
+  const newerId = await archiveAt(cwd, project.projectId, "2025-03-01T00:00:00.000Z");
+
+  const reopened = await provisioning.findOrCreateWorkspaceForDirectory(cwd);
+
+  expect(reopened).toMatchObject({
+    workspaceId: currentId,
+    projectId: project.projectId,
+    title: "Current work",
+    archivedAt: null,
+  });
+  expect(await workspaceRegistry.listAll()).toHaveLength(3);
+  expect((await workspaceRegistry.get(newerId))?.archivedAt).toBe(ARCHIVED_AT);
+  expect(await workspaceRegistry.get(removedId)).toEqual(previous);
+  expect(await projectRegistry.get(old.projectId)).toBeNull();
+});
+
+test("a new import uses the current workspace's project when an older owner is archived", async () => {
+  const cwd = path.join(tmpDir, "external-worktree");
+  const repo = path.join(tmpDir, "repo");
+  mkdirSync(cwd);
+  mkdirSync(repo);
+  const old = await provisioning.findOrCreateProjectForDirectory(cwd);
+  await archiveAt(cwd, old.projectId, "2025-01-01T00:00:00.000Z");
+  await projectRegistry.archive(old.projectId, ARCHIVED_AT);
+  const project = await provisioning.findOrCreateProjectForDirectory(repo);
+  const currentId = await archiveAt(cwd, project.projectId, "2025-02-01T00:00:00.000Z");
+
+  const result = await provisioning.runInImportWorkspace(
+    { cwd, newWorkspace: true },
+    async (target) => target.projectId,
+  );
+
+  expect(result.value).toBe(project.projectId);
+  expect(result.createdWorkspace).toMatchObject({ cwd, projectId: project.projectId });
+  expect((await workspaceRegistry.get(currentId))?.archivedAt).toBe(ARCHIVED_AT);
+  expect((await projectRegistry.get(old.projectId))?.archivedAt).toBe(ARCHIVED_AT);
+  expect(await projectRegistry.list()).toHaveLength(2);
+});
+
 test("default directory open skips archived background workspaces while explicit recovery preserves their visibility", async () => {
   const cwd = path.join(tmpDir, "repo");
   mkdirSync(cwd, { recursive: true });
