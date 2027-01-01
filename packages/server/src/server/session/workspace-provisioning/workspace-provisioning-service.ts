@@ -645,8 +645,8 @@ export function createWorkspaceProvisioningService(deps: {
   }
 
   /**
-   * The public workspace that represents a directory: its oldest active one, or else its oldest
-   * archived one while that workspace's project is active.
+   * Prefer the oldest active public workspace, then the oldest eligible public archive.
+   * Removing and re-adding a project can leave archives from both registrations at one path.
    */
   async function findWorkspaceForDirectory(
     normalizedCwd: string,
@@ -659,11 +659,16 @@ export function createWorkspaceProvisioningService(deps: {
       .sort(compareWorkspaceAge);
     const active = workspaces.find((workspace) => !workspace.archivedAt);
     if (active) return active;
-    const archived = workspaces.find((workspace) => workspace.archivedAt);
-    if (!archived) return null;
-    if (!archived.projectId) return archived;
-    const project = await projectRegistry.get(archived.projectId);
-    return project && !project.archivedAt ? archived : null;
+    const inactiveProjects = new Set<string>();
+    for (const workspace of workspaces) {
+      const { projectId } = workspace;
+      if (projectId === null) return workspace;
+      if (inactiveProjects.has(projectId)) continue;
+      const project = await projectRegistry.get(projectId);
+      if (project && !project.archivedAt) return workspace;
+      inactiveProjects.add(projectId);
+    }
+    return null;
   }
 
   async function openWorkspaceForDirectory(
